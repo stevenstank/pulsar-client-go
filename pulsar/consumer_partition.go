@@ -2918,7 +2918,12 @@ func (pc *partitionConsumer) grabConn(assignedBroker assignedBrokerTarget) error
 		pc.restoreClosedAckConns(closedAckConns)
 		restoreConn()
 		pc.log.WithError(err).Error("Failed to create consumer")
-		if err == internal.ErrRequestTimeOut {
+		// The SUBSCRIBE may have reached the broker. After a timeout, or when
+		// Close cancelled the consumer context while waiting for the response,
+		// close the consumer on this connection: Close only closes it on the
+		// previous connection, and the broker would otherwise keep it
+		// registered for as long as this connection stays open.
+		if err == internal.ErrRequestTimeOut || errors.Is(err, context.Canceled) {
 			requestID := pc.client.rpcClient.NewRequestID()
 			cmdClose := &pb.CommandCloseConsumer{
 				ConsumerId: proto.Uint64(pc.consumerID),

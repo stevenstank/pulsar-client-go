@@ -1900,3 +1900,69 @@ func TestGetLastMessageIDReturnsResultWhenLoopExitsAfterCompletingRequest(t *tes
 		assert.Equal(t, int64(2), res.msgID.entryID)
 	}
 }
+
+// cancelledSubscribeRPCClient blocks the SUBSCRIBE until its context is cancelled
+// and records the connections that CLOSE_CONSUMER is sent on.
+type cancelledSubscribeRPCClient struct {
+	grabConnSpyRPCClient
+	subscribeStarted chan struct{}
+
+	mu          sync.Mutex
+	closedOnCnx []internal.Connection
+}
+
+func (r *cancelledSubscribeRPCClient) RequestOnCnx(ctx context.Context, cnx internal.Connection, _ uint64,
+	cmdType pb.BaseCommand_Type, _ proto.Message) (*internal.RPCResult, error) {
+	switch cmdType {
+	case pb.BaseCommand_SUBSCRIBE:
+		// The SUBSCRIBE has been written to the connection: the broker registers
+		// the consumer whether or not the client waits for the response.
+		close(r.subscribeStarted)
+		<-ctx.Done()
+		return nil, context.Cause(ctx)
+	case pb.BaseCommand_CLOSE_CONSUMER:
+		r.mu.Lock()
+		r.closedOnCnx = append(r.closedOnCnx, cnx)
+		r.mu.Unlock()
+		return &internal.RPCResult{}, nil
+	default:
+		panic(fmt.Sprintf("cancelledSubscribeRPCClient: unexpected command type %v", cmdType))
+	}
+}
+
+// A consumer closed while its reconnection waits for the SUBSCRIBE response must
+// close itself on the new connection: the broker has registered it there, and
+// Close sends CLOSE_CONSUMER only on the previous connection. Otherwise the
+// consumer stays registered on the broker for as long as the pooled connection
+// is open, and blocks Exclusive and Failover subscriptions.
+func TestGrabConnClosesConsumerWhenSubscribeIsCancelledByClose(t *testing.T) {
+	oldCnx := newSpyConnection()
+	newCnx := newSpyConnection()
+	rpc := &cancelledSubscribeRPCClient{subscribeStarted: make(chan struct{})}
+	rpc.cnx = newCnx
+	pc := newGrabConnTestConsumer(oldCnx, &rpc.grabConnSpyRPCClient)
+	pc.client.rpcClient = rpc
+	pc.client.cnxPool = &grabConnMockPool{cnx: newCnx}
+	pc.ctx, pc.cancelFunc = context.WithCancel(context.Background())
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- pc.grabConn(assignedBrokerTarget{}) }()
+
+	<-rpc.subscribeStarted
+	// What Close does first, before it queues the close request behind the reconnection.
+	pc.cancelFunc()
+
+	select {
+	case err := <-errCh:
+		require.ErrorIs(t, err, context.Canceled)
+	case <-time.After(5 * time.Second):
+		t.Fatal("grabConn did not return after the consumer context was cancelled")
+	}
+
+	rpc.mu.Lock()
+	closedOnCnx := append([]internal.Connection(nil), rpc.closedOnCnx...)
+	rpc.mu.Unlock()
+	require.Contains(t, closedOnCnx, internal.Connection(newCnx),
+		"CLOSE_CONSUMER must be sent on the connection the SUBSCRIBE was sent on")
+	assert.Equal(t, internal.Connection(oldCnx), pc._getConn(), "a failed attempt keeps the previous connection")
+}
